@@ -728,6 +728,59 @@
       ]
     },
     {
+  "name": "bdev_compress_get_orphans",
+  "params": [
+    {
+      "name": "name",
+      "type": "string",
+      "description": "Optional compress vbdev name. If omitted, return all compress vbdevs that have an orphan."
+    }
+  ]
+},
+{
+  "name": "bdev_compress_create",
+  "params": [
+    {
+      "name": "base_bdev_name",
+      "type": "string",
+      "required": true,
+      "description": "Name of the base bdev"
+    },
+    {
+      "name": "pm_path",
+      "type": "string",
+      "required": true,
+      "description": "Path to persistent memory file or device used by the compress vbdev"
+    },
+    {
+      "name": "lb_size",
+      "type": "uint32",
+      "description": "Logical block size for the compressed device"
+    },
+    {
+      "name": "comp_algo",
+      "type": "string",
+      "description": "Compression algorithm to use: deflate or lz4"
+    },
+    {
+      "name": "comp_level",
+      "type": "uint32",
+      "description": "Compression level"
+    }
+  ]
+},
+{
+  "name": "bdev_compress_delete",
+  "params": [
+    {
+      "name": "name",
+      "type": "string",
+      "required": true,
+      "description": "Name of the compress vbdev"
+    }
+  ]
+},
+    {
       "name": "dsa_scan_accel_module",
       "params": [
         {

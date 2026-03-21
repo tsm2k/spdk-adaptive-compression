@@ -25,6 +25,19 @@ BLOCKDEV_MODULES_PRIVATE_LIBS +=  $(XNVME_LIB_DIR)/libxnvme.a -luring -laio -pth
 endif
 endif
 
+ifeq ($(CONFIG_VBDEV_COMPRESS),y)
+BLOCKDEV_MODULES_LIST += bdev_compress reduce
+BLOCKDEV_MODULES_PRIVATE_LIBS += -lpmem
+ifeq ($(CONFIG_VBDEV_COMPRESS_MLX5),y)
+BLOCKDEV_MODULES_PRIVATE_LIBS += -lmlx5 -libverbs
+endif
+endif
+
+ifeq ($(CONFIG_DPDK_COMPRESSDEV),y)
+ACCEL_MODULES_LIST += accel_dpdk_compressdev
+endif
+
+
 ifeq ($(CONFIG_VFIO_USER),y)
 BLOCKDEV_MODULES_LIST += vfio_user
 endif

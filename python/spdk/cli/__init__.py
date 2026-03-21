@@ -19,4 +19,5 @@ from . import trace as trace
 from . import ublk as ublk
 from . import vfio_user as vfio_user
 from . import vhost as vhost
+from . import compressdev as compressdev
 from . import vmd as vmd

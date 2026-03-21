@@ -18,6 +18,9 @@ DEPDIRS-log :=
 DEPDIRS-rte_vhost :=
 
 DEPDIRS-env_dpdk := log util
+DEPDIRS-accel_dpdk_compressdev := log thread $(JSON_LIBS) accel util
+DEPDIRS-bdev_compress := $(BDEV_DEPS_THREAD) reduce accel
+DEPDIRS-reduce := log util
 
 DEPDIRS-ioat := log
 DEPDIRS-ae4dma := log util

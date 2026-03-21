@@ -133,10 +133,10 @@ CONFIG_VFIO_USER_DIR=
 CONFIG_XNVME=n
 
 # Enable the dependencies for building the DPDK accel compress module
-CONFIG_DPDK_COMPRESSDEV=n
-
+CONFIG_DPDK_COMPRESSDEV=y
+CONFIG_VBDEV_COMPRESS=y
 # Enable mlx5_pci dpdk crypto PMD, enabled automatically if CONFIG_CRYPTO=y and libmlx5 exists
-CONFIG_CRYPTO_MLX5=n
+CONFIG_CRYPTO_MLX5=y
 
 # Enable UADK dpdk crypto PMD
 CONFIG_DPDK_UADK=n
@@ -145,7 +145,7 @@ CONFIG_DPDK_UADK=n
 CONFIG_ISCSI_INITIATOR=n
 
 # Enable the dependencies for building the crypto vbdev
-CONFIG_CRYPTO=n
+CONFIG_CRYPTO=y
 
 # Build spdk shared libraries in addition to the static ones.
 CONFIG_SHARED=n

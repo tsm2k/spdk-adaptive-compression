@@ -1,0 +1,8 @@
+network:
+  version: 2
+  renderer: networkd
+
+  bridges:
+    ovsbr1:
+      addresses:
+        - 192.168.50.4/24
