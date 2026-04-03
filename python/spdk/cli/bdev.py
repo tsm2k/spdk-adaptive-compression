@@ -1014,6 +1014,7 @@ def add_parser(subparsers):
     p.add_argument('name', help='pass through bdev name')
     p.set_defaults(func=bdev_passthru_delete)
 
+
     def bdev_get_bdevs(args):
         print_dict(args.client.bdev_get_bdevs(name=args.name, timeout=args.timeout))
 

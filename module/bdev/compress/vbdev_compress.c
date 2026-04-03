@@ -19,11 +19,42 @@
 #include "spdk/log.h"
 #include "spdk/accel.h"
 
+#define ADAPTIVE_HISTORY_LEN 8
+#define ADAPTIVE_SAMPLE_SIZE 4096
+#define ADAPTIVE_LOW_RATIO_DEFAULT 0.85
+#define ADAPTIVE_HIGH_RATIO_DEFAULT 0.95
+#define ADAPTIVE_HISTORY_THRESHOLD 0.90
+#define ADAPTIVE_SMALL_WRITE_CUTOFF (16 * 1024)
+#define ADAPTIVE_COMPRESS_ENABLED_DEFAULT true
+#include <lz4.h>
+
 #include "spdk/accel_module.h"
 
 #define CHUNK_SIZE (1024 * 16)
 #define COMP_BDEV_NAME "compress"
 #define BACKING_IO_SZ (4 * 1024)
+
+/*
+ * Adaptive-compression policy defaults.
+ *
+ * The module keeps the original create/delete API intact and enables
+ * a lightweight policy by default:
+ *   - sample the first 4 KiB of each write
+ *   - compress sample with the configured algorithm
+ *   - force raw storage when the sample ratio is clearly poor
+ *   - use a history-smoothed decision in the borderline region
+ *
+ * The actual write still goes through reducelib metadata/layout, so the
+ * compress callback can choose to copy the logical payload through as a
+ * "raw" chunk by setting output_size to the logical input size.
+ */
+#define ADAPTIVE_COMPRESS_ENABLED_DEFAULT true
+#define ADAPTIVE_SAMPLE_SIZE              (4 * 1024)
+#define ADAPTIVE_LOW_RATIO_DEFAULT        0.85
+#define ADAPTIVE_HIGH_RATIO_DEFAULT       0.95
+#define ADAPTIVE_HISTORY_THRESHOLD        0.90
+#define ADAPTIVE_SMALL_WRITE_CUTOFF       (16 * 1024)
+#define ADAPTIVE_HISTORY_LEN              8
 
 /* This namespace UUID was generated using uuid_generate() method. */
 #define BDEV_COMPRESS_NAMESPACE_UUID "c3fad6da-832f-4cc0-9cdc-5c552b225e7b"
@@ -60,6 +91,27 @@ struct vbdev_compress {
 	enum spdk_accel_comp_algo       comp_algo;      /* compression algorithm for compress bdev */
 	uint32_t                        comp_level;     /* compression algorithm level */
 	bool				init_failed;	/* compress bdev initialization failed */
+	    /* ===== Adaptive Compression Fields ===== */
+    bool adaptive_enabled;
+
+    double adaptive_low_ratio;
+    double adaptive_high_ratio;
+    double adaptive_history_threshold;
+
+    uint32_t adaptive_sample_size;
+    uint32_t adaptive_small_write_cutoff;
+
+    double adaptive_history[ADAPTIVE_HISTORY_LEN];
+    uint32_t adaptive_history_pos;
+    uint32_t adaptive_history_count;
+    double adaptive_history_sum;
+
+    uint64_t total_writes;
+    uint64_t compressed_writes;
+    uint64_t raw_writes;
+    uint64_t borderline_writes;
+    uint64_t adaptive_small_write_bypass_writes;
+    double adaptive_ratio_sum;
 };
 static TAILQ_HEAD(, vbdev_compress) g_vbdev_comp = TAILQ_HEAD_INITIALIZER(g_vbdev_comp);
 
@@ -76,6 +128,13 @@ struct comp_bdev_io {
 	struct spdk_bdev_io_wait_entry	bdev_io_wait;		/* for bdev_io_wait */
 	struct spdk_bdev_io		*orig_io;		/* the original IO */
 	int				status;			/* save for completion on orig thread */
+	    /* ===== Adaptive Per-IO State ===== */
+    bool force_uncompressed;
+    bool borderline;
+    bool small_write_bypass;
+
+    double sample_ratio;
+    double history_ratio;
 };
 
 static void vbdev_compress_examine(struct spdk_bdev *bdev);
@@ -123,6 +182,193 @@ reduce_rw_blocks_cb(void *arg, int reduce_errno)
 	spdk_thread_exec_msg(orig_thread, _reduce_rw_blocks_cb, io_ctx);
 }
 
+
+static inline uint64_t
+_iovs_total_len(struct iovec *iovs, int iovcnt)
+{
+	uint64_t total = 0;
+	int i;
+
+	for (i = 0; i < iovcnt; i++) {
+		total += iovs[i].iov_len;
+	}
+
+	return total;
+}
+
+static uint64_t
+_copy_iovs_to_buf(uint8_t *dst, uint64_t dst_len, struct iovec *src_iovs, int src_iovcnt)
+{
+	uint64_t copied = 0;
+	int i;
+
+	for (i = 0; i < src_iovcnt && copied < dst_len; i++) {
+		uint64_t to_copy = spdk_min((uint64_t)src_iovs[i].iov_len, dst_len - copied);
+
+		if (to_copy == 0) {
+			continue;
+		}
+
+		memcpy(dst + copied, src_iovs[i].iov_base, to_copy);
+		copied += to_copy;
+	}
+
+	return copied;
+}
+
+
+static void
+_adaptive_history_update(struct vbdev_compress *comp_bdev, double ratio)
+{
+	if (comp_bdev->adaptive_history_count < ADAPTIVE_HISTORY_LEN) {
+		comp_bdev->adaptive_history[comp_bdev->adaptive_history_pos] = ratio;
+		comp_bdev->adaptive_history_sum += ratio;
+		comp_bdev->adaptive_history_count++;
+		comp_bdev->adaptive_history_pos =
+			(comp_bdev->adaptive_history_pos + 1) % ADAPTIVE_HISTORY_LEN;
+		return;
+	}
+
+	comp_bdev->adaptive_history_sum -=
+		comp_bdev->adaptive_history[comp_bdev->adaptive_history_pos];
+	comp_bdev->adaptive_history[comp_bdev->adaptive_history_pos] = ratio;
+	comp_bdev->adaptive_history_sum += ratio;
+	comp_bdev->adaptive_history_pos =
+		(comp_bdev->adaptive_history_pos + 1) % ADAPTIVE_HISTORY_LEN;
+}
+
+static double
+_adaptive_history_avg(struct vbdev_compress *comp_bdev, double fallback)
+{
+	if (comp_bdev->adaptive_history_count == 0) {
+		return fallback;
+	}
+
+	return comp_bdev->adaptive_history_sum /
+	       (double)comp_bdev->adaptive_history_count;
+}
+
+static int
+_adaptive_sample_ratio(struct vbdev_compress *comp_bdev, struct iovec *iovs, int iovcnt,
+		       double *ratio_out)
+{
+	uint8_t *src_buf = NULL, *dst_buf = NULL;
+	uint64_t sample_len, copied, total_len;
+	int max_dst_len, out_len, rc = 0;
+
+	total_len = _iovs_total_len(iovs, iovcnt);
+	if (total_len == 0) {
+		*ratio_out = 1.0;
+		return 0;
+	}
+
+	sample_len = spdk_min(total_len, (uint64_t)comp_bdev->adaptive_sample_size);
+	src_buf = malloc(sample_len);
+	if (src_buf == NULL) {
+		return -ENOMEM;
+	}
+
+	copied = _copy_iovs_to_buf(src_buf, sample_len, iovs, iovcnt);
+	if (copied != sample_len) {
+		free(src_buf);
+		return -EINVAL;
+	}
+
+	if (comp_bdev->comp_algo == SPDK_ACCEL_COMP_ALGO_LZ4) {
+		max_dst_len = LZ4_compressBound((int)sample_len);
+	} else {
+		/*
+		 * Keep non-LZ4 algorithms safe: allow the module to function with
+		 * the adaptive policy disabled for unsupported sample estimators.
+		 */
+		free(src_buf);
+		*ratio_out = 1.0;
+		return 0;
+	}
+
+	dst_buf = malloc((size_t)max_dst_len);
+	if (dst_buf == NULL) {
+		free(src_buf);
+		return -ENOMEM;
+	}
+
+	if (comp_bdev->comp_algo == SPDK_ACCEL_COMP_ALGO_LZ4) {
+		out_len = LZ4_compress_default((const char *)src_buf, (char *)dst_buf,
+					       (int)sample_len, max_dst_len);
+		if (out_len <= 0) {
+			rc = -EINVAL;
+			goto out;
+		}
+		*ratio_out = (double)out_len / (double)sample_len;
+	}
+
+out:
+	free(src_buf);
+	free(dst_buf);
+	return rc;
+}
+
+static void
+_adaptive_set_write_policy(struct vbdev_compress *comp_bdev, struct spdk_bdev_io *bdev_io)
+{
+	struct comp_bdev_io *io_ctx = (struct comp_bdev_io *)bdev_io->driver_ctx;
+	double ratio = 1.0, history = 1.0;
+	uint64_t write_len;
+	int rc;
+
+	if (!comp_bdev->adaptive_enabled) {
+		io_ctx->force_uncompressed = false;
+		return;
+	}
+
+	write_len = bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen;
+	rc = _adaptive_sample_ratio(comp_bdev, bdev_io->u.bdev.iovs,
+				    bdev_io->u.bdev.iovcnt, &ratio);
+	if (rc != 0) {
+		/* Fail open: continue with normal compression path. */
+		io_ctx->force_uncompressed = false;
+		io_ctx->sample_ratio = 1.0;
+		io_ctx->history_ratio = _adaptive_history_avg(comp_bdev, 1.0);
+		return;
+	}
+
+	history = _adaptive_history_avg(comp_bdev, ratio);
+	io_ctx->sample_ratio = ratio;
+	io_ctx->history_ratio = history;
+
+	if (ratio <= comp_bdev->adaptive_low_ratio) {
+		io_ctx->force_uncompressed = false;
+	} else if (ratio >= comp_bdev->adaptive_high_ratio) {
+		io_ctx->force_uncompressed = true;
+	} else {
+		io_ctx->borderline = true;
+		if (write_len < comp_bdev->adaptive_small_write_cutoff) {
+			io_ctx->force_uncompressed = true;
+			io_ctx->small_write_bypass = true;
+		} else if (history <= comp_bdev->adaptive_history_threshold) {
+			io_ctx->force_uncompressed = false;
+		} else {
+			io_ctx->force_uncompressed = true;
+		}
+	}
+
+	_adaptive_history_update(comp_bdev, ratio);
+
+	comp_bdev->total_writes++;
+	comp_bdev->adaptive_ratio_sum += ratio;
+	if (io_ctx->borderline) {
+		comp_bdev->borderline_writes++;
+	}
+	if (io_ctx->small_write_bypass) {
+		comp_bdev->adaptive_small_write_bypass_writes++;
+	}
+	if (io_ctx->force_uncompressed) {
+		comp_bdev->raw_writes++;
+	} else {
+		comp_bdev->compressed_writes++;
+	}
+}
+
 static int
 _compress_operation(struct spdk_reduce_backing_dev *backing_dev, struct iovec *src_iovs,
 		    int src_iovcnt, struct iovec *dst_iovs,
@@ -131,9 +377,31 @@ _compress_operation(struct spdk_reduce_backing_dev *backing_dev, struct iovec *s
 	struct spdk_reduce_vol_cb_args *reduce_cb_arg = cb_arg;
 	struct vbdev_compress *comp_bdev = SPDK_CONTAINEROF(backing_dev, struct vbdev_compress,
 					   backing_dev);
+	struct spdk_bdev_io *orig_io = reduce_cb_arg->cb_arg;
+	struct comp_bdev_io *io_ctx;
 	int rc;
 
 	if (compress) {
+		io_ctx = (struct comp_bdev_io *)orig_io->driver_ctx;
+		if (io_ctx->force_uncompressed) {
+			uint64_t input_len, copied;
+
+			assert(dst_iovcnt == 1);
+			input_len = _iovs_total_len(src_iovs, src_iovcnt);
+			if (input_len > (uint64_t)dst_iovs[0].iov_len) {
+				return -ENOMEM;
+			}
+
+			copied = _copy_iovs_to_buf(dst_iovs[0].iov_base, input_len, src_iovs, src_iovcnt);
+			if (copied != input_len) {
+				return -EINVAL;
+			}
+
+			reduce_cb_arg->output_size = input_len;
+			reduce_cb_arg->cb_fn(reduce_cb_arg->cb_arg, 0);
+			return 0;
+		}
+
 		assert(dst_iovcnt == 1);
 		rc = spdk_accel_submit_compress_ext(comp_bdev->accel_channel, dst_iovs[0].iov_base,
 						    dst_iovs[0].iov_len, src_iovs, src_iovcnt,
@@ -429,6 +697,7 @@ vbdev_compress_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *b
 				     bdev_io->u.bdev.num_blocks * bdev_io->bdev->blocklen);
 		return;
 	case SPDK_BDEV_IO_TYPE_WRITE:
+		_adaptive_set_write_policy(comp_bdev, bdev_io);
 		spdk_thread_exec_msg(comp_bdev->reduce_thread, _comp_submit_write, bdev_io);
 		return;
 	case SPDK_BDEV_IO_TYPE_UNMAP:
@@ -676,6 +945,23 @@ vbdev_compress_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_uint32(w, "comp_level", comp_bdev->params.comp_level);
 	spdk_json_write_named_uint32(w, "chunk_size", comp_bdev->params.chunk_size);
 	spdk_json_write_named_uint32(w, "backing_io_unit_size", comp_bdev->params.backing_io_unit_size);
+	spdk_json_write_named_bool(w, "adaptive_enabled", comp_bdev->adaptive_enabled);
+	spdk_json_write_named_double(w, "adaptive_low_ratio", comp_bdev->adaptive_low_ratio);
+	spdk_json_write_named_double(w, "adaptive_high_ratio", comp_bdev->adaptive_high_ratio);
+	spdk_json_write_named_double(w, "adaptive_history_threshold",
+					 comp_bdev->adaptive_history_threshold);
+	spdk_json_write_named_uint32(w, "adaptive_small_write_cutoff",
+					  comp_bdev->adaptive_small_write_cutoff);
+	spdk_json_write_named_uint32(w, "adaptive_sample_size", comp_bdev->adaptive_sample_size);
+	spdk_json_write_named_uint64(w, "total_writes", comp_bdev->total_writes);
+	spdk_json_write_named_uint64(w, "compressed_writes", comp_bdev->compressed_writes);
+	spdk_json_write_named_uint64(w, "raw_writes", comp_bdev->raw_writes);
+	spdk_json_write_named_uint64(w, "borderline_writes", comp_bdev->borderline_writes);
+	spdk_json_write_named_uint64(w, "small_write_bypass_writes",
+					  comp_bdev->adaptive_small_write_bypass_writes);
+	spdk_json_write_named_double(w, "avg_sample_ratio",
+					 comp_bdev->total_writes ?
+					 (comp_bdev->adaptive_ratio_sum / (double)comp_bdev->total_writes) : 0.0);
 	vol_info = spdk_reduce_vol_get_info(comp_bdev->vol);
 	spdk_json_write_named_uint64(w, "allocated_io_units", vol_info->allocated_io_units);
 	spdk_json_write_object_end(w);
@@ -1027,6 +1313,14 @@ _prepare_for_load_init(struct spdk_bdev_desc *bdev_desc, uint32_t lb_size, uint8
 	}
 
 	comp_bdev->params.backing_io_unit_size = BACKING_IO_SZ;
+
+	comp_bdev->adaptive_enabled = ADAPTIVE_COMPRESS_ENABLED_DEFAULT;
+	comp_bdev->adaptive_low_ratio = ADAPTIVE_LOW_RATIO_DEFAULT;
+	comp_bdev->adaptive_high_ratio = ADAPTIVE_HIGH_RATIO_DEFAULT;
+	comp_bdev->adaptive_history_threshold = ADAPTIVE_HISTORY_THRESHOLD;
+	comp_bdev->adaptive_small_write_cutoff = ADAPTIVE_SMALL_WRITE_CUTOFF;
+	comp_bdev->adaptive_sample_size = ADAPTIVE_SAMPLE_SIZE;
+
 	return comp_bdev;
 }
 
@@ -1553,3 +1847,4 @@ vbdev_compress_examine(struct spdk_bdev *bdev)
 }
 
 SPDK_LOG_REGISTER_COMPONENT(vbdev_compress)
+

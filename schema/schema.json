@@ -205,6 +205,56 @@
       ]
     },
     {
+      "name": "bdev_adaptcomp_create_req",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true,
+          "description": "Name of the adaptcomp virtual bdev"
+        },
+        {
+          "name": "comp_bdev_name",
+          "type": "string",
+          "required": true,
+          "description": "Name of the compressed child path bdev"
+        },
+        {
+          "name": "bypass_bdev_name",
+          "type": "string",
+          "required": true,
+          "description": "Name of the bypass/encrypt-only child path bdev"
+        },
+        {
+          "name": "chunk_size_mb",
+          "type": "uint64",
+          "description": "Chunk size in MiB for route metadata tracking"
+        }
+      ]
+    },
+    {
+      "name": "bdev_adaptcomp_delete_req",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true,
+          "description": "Name of the adaptcomp virtual bdev"
+        }
+      ]
+    },
+    {
+      "name": "bdev_adaptcomp_get_stats_req",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true,
+          "description": "Name of the adaptcomp virtual bdev"
+        }
+      ]
+    },
+    {
       "name": "vhost_blk_controller_params",
       "fields": [
         {
@@ -271,6 +321,63 @@
           "description": "Signal to send (SIGINT, SIGTERM, SIGQUIT, SIGHUP, or SIGKILL)"
         }
       ]
+    },
+    {
+      "name": "bdev_adaptcomp_create",
+      "description": "Create an adaptcomp virtual bdev",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "comp_bdev_name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "bypass_bdev_name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "chunk_size_mb",
+          "type": "uint64",
+          "required": false
+        }
+      ],
+      "result": {
+        "type": "string"
+      }
+    },
+    {
+      "name": "bdev_adaptcomp_delete",
+      "description": "Delete an adaptcomp virtual bdev",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "result": {
+        "type": "boolean"
+      }
+    },
+    {
+      "name": "bdev_adaptcomp_get_stats",
+      "description": "Get adaptcomp statistics",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "result": {
+        "type": "object"
+      }
     },
     {
       "name": "framework_monitor_context_switch",
